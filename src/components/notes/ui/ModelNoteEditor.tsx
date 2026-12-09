@@ -1422,6 +1422,45 @@ const ModelNoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(
         });
         return;
       }
+      if (sameNote) {
+        // The open note changed underneath the editor (an edit made outside the app was
+        // merged in). Apply it as one more edit rather than a reload, so the caret and the
+        // undo history survive.
+        const selection = currentSelection();
+        const keptSelection =
+          selection &&
+          [selection.anchor.blockId, selection.focus.blockId].every((blockId) => {
+            const before = blocksByIdRef.current.get(blockId);
+            const after = note.blocks.find((block) => block.id === blockId);
+            return (
+              before !== undefined &&
+              after !== undefined &&
+              (before === after || JSON.stringify(before) === JSON.stringify(after))
+            );
+          })
+            ? selection
+            : null;
+        const nextState = commitNoteEditorBlocks({
+          currentBlocks: blocksRef.current,
+          history: historyRef.current,
+          nextBlocks: note.blocks,
+          selection: keptSelection,
+          mergeKey: null,
+          bookId: note.bookId,
+          render: true
+        });
+        setCurrentBlocks(nextState.blocks);
+        historyRef.current = nextState.history;
+        pendingSelectionRestoreRef.current = keptSelection;
+        setRenderedBlocks(nextState.blocks);
+        lastDispatchedBlocksRef.current = note.blocks;
+        debugLocalAction("notes.interaction.external-blocks-applied", {
+          noteId: note.id,
+          blockCount: note.blocks.length,
+          selectionKept: keptSelection !== null
+        });
+        return;
+      }
       const runtime = createNoteEditorRuntimeState(note.blocks, note.bookId, null);
       setCurrentBlocks(runtime.blocks);
       setRenderedBlocks(runtime.blocks);

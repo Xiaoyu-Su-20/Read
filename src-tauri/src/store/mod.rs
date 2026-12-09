@@ -113,6 +113,21 @@ fn prepare_render_request_for(
     )
 }
 
+/// Note ids are file names inside the notes folder; reject anything that could leave it.
+fn validate_note_id(note_id: &str) -> AppResult<()> {
+    let valid = !note_id.is_empty()
+        && note_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(crate::error::AppError::InvalidInput(
+            "Invalid note id.".to_string(),
+        ))
+    }
+}
+
 impl LibraryStore {
     pub fn new(app_dir: impl AsRef<Path>, library_dir: impl AsRef<Path>) -> Self {
         Self {
@@ -434,6 +449,7 @@ impl LibraryStore {
         self.notes.get_or_create_for_book(&self.paths, &document)
     }
 
+    #[cfg(test)]
     pub fn save_note(&self, note: NoteDocument) -> AppResult<NoteDocument> {
         self.ensure_ready()?;
 
@@ -442,6 +458,32 @@ impl LibraryStore {
         }
 
         self.notes.save(&self.paths, note)
+    }
+
+    pub fn save_note_checked(
+        &self,
+        note: NoteDocument,
+        base_revision: Option<&str>,
+    ) -> AppResult<crate::models::NoteSaveOutcome> {
+        self.ensure_ready()?;
+
+        if let Some(book_id) = note.book_id.as_deref() {
+            let _ = self.catalog.find_document_by_id(&self.paths, book_id)?;
+        }
+
+        self.notes.save_checked(&self.paths, note, base_revision)
+    }
+
+    pub fn note_revision(&self, note_id: &str) -> AppResult<Option<String>> {
+        self.ensure_ready()?;
+        validate_note_id(note_id)?;
+        self.notes.disk_revision(&self.paths, note_id)
+    }
+
+    pub fn note_snapshot(&self, note_id: &str) -> AppResult<crate::models::NoteSnapshot> {
+        self.ensure_ready()?;
+        validate_note_id(note_id)?;
+        self.notes.snapshot(&self.paths, note_id)
     }
 
     pub fn list_standalone_notes(&self) -> AppResult<Vec<NoteIndexEntry>> {

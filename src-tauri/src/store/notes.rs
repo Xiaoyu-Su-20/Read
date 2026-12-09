@@ -7,8 +7,8 @@ use crate::{
     models::{
         DocumentDeleteState, DocumentRecord, DocumentSourceReference,
         DocumentSourceReferenceKind, NoteBlock, NoteBlockType, NoteDocument, NoteIndex,
-        NoteIndexEntry, NoteInlineNode, NotePageLinkNode, NoteTextNode, NoteTopicCardNode,
-        StandaloneNoteSearchHit,
+        NoteIndexEntry, NoteInlineNode, NotePageLinkNode, NoteSaveOutcome, NoteSaveStatus,
+        NoteSnapshot, NoteTextNode, NoteTopicCardNode, StandaloneNoteSearchHit,
     },
 };
 
@@ -321,6 +321,66 @@ impl NoteStore {
         self.save_notes_index(paths, &index)?;
 
         Ok(note)
+    }
+
+    /// A token that changes whenever the note file is rewritten, by Readr or by anything else
+    /// (an agent editing the JSON directly). `None` when the file does not exist.
+    pub fn disk_revision(&self, paths: &StorePaths, note_id: &str) -> AppResult<Option<String>> {
+        let metadata = match fs::metadata(paths.note_path(note_id)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let modified_nanos = metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        Ok(Some(format!("{modified_nanos}-{}", metadata.len())))
+    }
+
+    pub fn snapshot(&self, paths: &StorePaths, note_id: &str) -> AppResult<NoteSnapshot> {
+        // Read the revision before the content: if the file is rewritten in between, the
+        // revision is stale and the caller simply syncs once more.
+        let revision = self.disk_revision(paths, note_id)?.ok_or_else(|| {
+            AppError::InvalidInput("The note file no longer exists.".to_string())
+        })?;
+        let note = self.load_note_document(paths, note_id)?;
+        Ok(NoteSnapshot { note, revision })
+    }
+
+    /// Saves `note` only if the file on disk is still the one the caller last synced with
+    /// (`base_revision`). Otherwise nothing is written and the current file is returned so the
+    /// caller can merge instead of overwriting someone else's edit.
+    pub fn save_checked(
+        &self,
+        paths: &StorePaths,
+        note: NoteDocument,
+        base_revision: Option<&str>,
+    ) -> AppResult<NoteSaveOutcome> {
+        let note_id = note.id.clone();
+        if let Some(current) = self.disk_revision(paths, &note_id)? {
+            if base_revision != Some(current.as_str()) {
+                let disk_note = self.load_note_document(paths, &note_id).map_err(|error| {
+                    AppError::InvalidInput(format!(
+                        "The note file was changed outside Readr and cannot be read, so your edits were not saved over it: {error}"
+                    ))
+                })?;
+                return Ok(NoteSaveOutcome {
+                    status: NoteSaveStatus::Conflict,
+                    note: disk_note,
+                    revision: current,
+                });
+            }
+        }
+
+        let saved = self.save(paths, note)?;
+        let revision = self.disk_revision(paths, &note_id)?.unwrap_or_default();
+        Ok(NoteSaveOutcome {
+            status: NoteSaveStatus::Saved,
+            note: saved,
+            revision,
+        })
     }
 
     pub fn load_notes_index(&self, paths: &StorePaths) -> AppResult<NoteIndex> {
