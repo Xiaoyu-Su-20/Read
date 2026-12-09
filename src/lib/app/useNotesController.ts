@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getOrCreateNoteForBook, openStandaloneNote, saveNote } from "../api";
+import {
+  getNoteRevision,
+  getNoteSnapshot,
+  getOrCreateNoteForBook,
+  openStandaloneNote,
+  saveNote
+} from "../api";
 import { debugLocalAction, runDebugProcess, startDebugProcess } from "../debugLog";
 import {
   getNoteBlocksUpdateProfile,
@@ -12,7 +18,27 @@ import {
   normalizeNoteDocument,
   noteToPlainText
 } from "../notes";
+import { mergeNoteBlocks, mergeNoteDocuments, noteContentEqual } from "../noteSync";
 import type { NoteBlock, NoteDocument } from "../types";
+
+/** How often the open note's file is checked for edits made outside the app. */
+const NOTE_DISK_SYNC_INTERVAL_MS = 1500;
+
+/** The last state the editor and the note file agreed on. */
+type SyncedNoteState = {
+  revision: string | null;
+  note: NoteDocument;
+};
+
+/**
+ * An outside edit that was merged into the controller's note but that the editor has not
+ * rendered yet. Blocks the editor sends in the meantime predate the merge and are merged again.
+ */
+type PendingExternalMerge = {
+  base: NoteDocument;
+  remote: NoteDocument;
+  mergedBlocks: NoteBlock[];
+};
 
 export type NoteTarget =
   | {
@@ -53,6 +79,11 @@ export function useNotesController({
   const localRevisionRef = useRef(0);
   const activeTargetKeyRef = useRef<string | null>(null);
   const pendingBlocksCommitProfilesRef = useRef<PendingBlocksCommitProfile[]>([]);
+  const syncedRef = useRef<SyncedNoteState | null>(null);
+  const pendingExternalMergeRef = useRef<PendingExternalMerge | null>(null);
+  const diskSyncInFlightRef = useRef(false);
+  const composingRef = useRef(false);
+  const scheduleSaveRef = useRef<() => void>(() => undefined);
 
   const targetKey = useMemo(() => {
     if (!target) {
@@ -74,6 +105,82 @@ export function useNotesController({
     }
   }, []);
 
+  /**
+   * Folds the note as it is on disk into the open note. Blocks only the outside writer changed
+   * are taken, blocks only the user changed are kept, and a block both changed keeps the
+   * user's version with the other one added below it.
+   */
+  const applyRemoteNote = useCallback(
+    (remoteNote: NoteDocument, revision: string, reason: string) => {
+      const local = noteRef.current;
+      if (!local || local.id !== remoteNote.id) {
+        return;
+      }
+
+      const remote = normalizeNoteDocument(remoteNote);
+      const base = syncedRef.current?.note ?? local;
+      const merged = mergeNoteDocuments(base, local, remote);
+      const pending = pendingExternalMergeRef.current;
+      syncedRef.current = { revision, note: remote };
+
+      const blocksChanged = merged.blocks !== local.blocks;
+      const titleChanged = merged.title !== local.title;
+      if (blocksChanged) {
+        pendingExternalMergeRef.current = {
+          base: pending?.base ?? base,
+          remote,
+          mergedBlocks: merged.blocks
+        };
+      } else if (pending) {
+        pending.remote = remote;
+      }
+
+      const nextNote: NoteDocument =
+        blocksChanged || titleChanged
+          ? {
+              ...local,
+              updatedAt: remote.updatedAt,
+              title: merged.title,
+              blocks: merged.blocks
+            }
+          : local;
+      if (nextNote !== local) {
+        localRevisionRef.current += 1;
+        noteRef.current = nextNote;
+        setNote(nextNote);
+      }
+
+      const dirty = !noteContentEqual(nextNote, remote);
+      dirtyRef.current = dirty;
+      if (dirty) {
+        scheduleSaveRef.current();
+      } else if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      debugLocalAction("notes.sync.external-change-merged", {
+        noteId: local.id,
+        reason,
+        blocksChanged,
+        titleChanged,
+        conflicts: merged.conflicts,
+        localBlockCount: local.blocks.length,
+        remoteBlockCount: remote.blocks.length,
+        mergedBlockCount: merged.blocks.length,
+        dirtyAfterMerge: dirty
+      });
+      if (merged.conflicts > 0) {
+        setStatusMessage(
+          merged.conflicts === 1
+            ? "A block you edited was also changed outside Readr. Both versions were kept."
+            : `${merged.conflicts} blocks you edited were also changed outside Readr. Both versions were kept.`
+        );
+      }
+    },
+    [setStatusMessage]
+  );
+
   const persistNote = useCallback(
     async (targetNote: NoteDocument, reason: string) => {
       const process = startDebugProcess("notes.save", {
@@ -85,7 +192,21 @@ export function useNotesController({
       const revisionAtStart = localRevisionRef.current;
       try {
         lastSaveErrorRef.current = null;
-        const savedNote = normalizeNoteDocument(await saveNote(targetNote));
+        const outcome = await saveNote(targetNote, syncedRef.current?.revision ?? null);
+        if (outcome.status === "conflict") {
+          // The file was rewritten outside the app since the last sync. Nothing was saved:
+          // merge first, then the merged note is saved against the new revision.
+          applyRemoteNote(outcome.note, outcome.revision, `save-conflict:${reason}`);
+          process.finish();
+          return;
+        }
+        const savedNote = normalizeNoteDocument(outcome.note);
+        if (noteRef.current?.id === savedNote.id) {
+          syncedRef.current = {
+            revision: outcome.revision,
+            note: { ...savedNote, blocks: targetNote.blocks }
+          };
+        }
         if (
           noteRef.current?.id === savedNote.id &&
           localRevisionRef.current === revisionAtStart
@@ -114,7 +235,7 @@ export function useNotesController({
         }
       }
     },
-    [setStatusMessage]
+    [applyRemoteNote, setStatusMessage]
   );
 
   const flushNow = useCallback(
@@ -162,6 +283,53 @@ export function useNotesController({
     }, NOTE_SAVE_DEBOUNCE_MS);
   }, [clearScheduledSave, flushNow]);
 
+  useEffect(() => {
+    scheduleSaveRef.current = scheduleSave;
+  }, [scheduleSave]);
+
+  /** Checks whether the open note's file changed on disk and merges it in if so. */
+  const syncFromDisk = useCallback(
+    async (reason: string) => {
+      const current = noteRef.current;
+      if (
+        !current ||
+        diskSyncInFlightRef.current ||
+        saveInFlightRef.current ||
+        composingRef.current
+      ) {
+        return;
+      }
+
+      diskSyncInFlightRef.current = true;
+      try {
+        const revision = await getNoteRevision(current.id);
+        const stillCurrent = () =>
+          noteRef.current?.id === current.id && !saveInFlightRef.current && !composingRef.current;
+        if (revision !== null && revision !== syncedRef.current?.revision && stillCurrent()) {
+          const snapshot = await getNoteSnapshot(current.id);
+          if (stillCurrent()) {
+            applyRemoteNote(snapshot.note, snapshot.revision, reason);
+          }
+        }
+        // A save that was refused or failed leaves the note dirty with nothing scheduled.
+        if (
+          noteRef.current?.id === current.id &&
+          dirtyRef.current &&
+          saveTimerRef.current === null &&
+          !saveInFlightRef.current
+        ) {
+          scheduleSaveRef.current();
+        }
+      } catch {
+        // The file can be half-written while something else is saving it; the next check
+        // reads it again.
+      } finally {
+        diskSyncInFlightRef.current = false;
+      }
+    },
+    [applyRemoteNote]
+  );
+
   const replaceNote = useCallback((nextNote: NoteDocument) => {
     const normalized = normalizeNoteDocument(nextNote);
     localRevisionRef.current = 0;
@@ -171,6 +339,12 @@ export function useNotesController({
 
   useEffect(() => {
     noteRef.current = note;
+    // This runs after the editor's own effects for the same render, so once the merged blocks
+    // are the committed note the editor has applied them.
+    const pending = pendingExternalMergeRef.current;
+    if (pending && note?.blocks === pending.mergedBlocks && !composingRef.current) {
+      pendingExternalMergeRef.current = null;
+    }
   }, [note]);
 
   useEffect(() => {
@@ -214,6 +388,8 @@ export function useNotesController({
     pendingBlocksCommitProfilesRef.current = [];
     localRevisionRef.current = 0;
     activeTargetKeyRef.current = targetKey;
+    syncedRef.current = null;
+    pendingExternalMergeRef.current = null;
 
     if (!target) {
       noteRef.current = null;
@@ -239,14 +415,25 @@ export function useNotesController({
             target: "standalone"
           },
       async () => {
-        const loadedNote = normalizeNoteDocument(
+        let loadedNote = normalizeNoteDocument(
           target.kind === "document"
             ? await getOrCreateNoteForBook(target.documentId)
             : await openStandaloneNote(target.noteId)
         );
+        // Re-read the file together with its revision, so later saves and disk checks know
+        // exactly which version the editor started from.
+        let revision: string | null = null;
+        try {
+          const snapshot = await getNoteSnapshot(loadedNote.id);
+          loadedNote = normalizeNoteDocument(snapshot.note);
+          revision = snapshot.revision;
+        } catch {
+          // Without a revision the first save is treated as a conflict and merged.
+        }
         if (cancelled) {
           return;
         }
+        syncedRef.current = { revision, note: loadedNote };
         replaceNote(loadedNote);
         dirtyRef.current = false;
         setLoading(false);
@@ -288,17 +475,40 @@ export function useNotesController({
       void flushNow("before-unload");
     }
 
+    function syncOnWindowFocus() {
+      void syncFromDisk("window-focus");
+    }
+
+    function trackCompositionStart() {
+      composingRef.current = true;
+    }
+
+    function trackCompositionEnd() {
+      composingRef.current = false;
+    }
+
+    const diskSyncTimer = window.setInterval(() => {
+      void syncFromDisk("poll");
+    }, NOTE_DISK_SYNC_INTERVAL_MS);
+
     window.document.addEventListener("visibilitychange", flushOnVisibilityChange);
     window.addEventListener("blur", flushOnWindowBlur);
     window.addEventListener("beforeunload", flushOnBeforeUnload);
+    window.addEventListener("focus", syncOnWindowFocus);
+    window.addEventListener("compositionstart", trackCompositionStart, true);
+    window.addEventListener("compositionend", trackCompositionEnd, true);
 
     return () => {
       window.document.removeEventListener("visibilitychange", flushOnVisibilityChange);
       window.removeEventListener("blur", flushOnWindowBlur);
       window.removeEventListener("beforeunload", flushOnBeforeUnload);
+      window.removeEventListener("focus", syncOnWindowFocus);
+      window.removeEventListener("compositionstart", trackCompositionStart, true);
+      window.removeEventListener("compositionend", trackCompositionEnd, true);
+      window.clearInterval(diskSyncTimer);
       clearScheduledSave();
     };
-  }, [clearScheduledSave, flushNow]);
+  }, [clearScheduledSave, flushNow, syncFromDisk]);
 
   const updateTitle = useCallback(
     (title: string) => {
@@ -321,8 +531,19 @@ export function useNotesController({
   );
 
   const updateBlocks = useCallback(
-    (blocks: NoteBlock[]) => {
-      const updateProfile = getNoteBlocksUpdateProfile(blocks);
+    (editorBlocks: NoteBlock[]) => {
+      // Blocks sent before the editor rendered an outside edit do not contain it yet.
+      let blocks = editorBlocks;
+      const pendingMerge = pendingExternalMergeRef.current;
+      if (pendingMerge && editorBlocks !== pendingMerge.mergedBlocks) {
+        blocks = mergeNoteBlocks(
+          pendingMerge.base.blocks,
+          editorBlocks,
+          pendingMerge.remote.blocks
+        ).blocks;
+        pendingMerge.mergedBlocks = blocks;
+      }
+      const updateProfile = getNoteBlocksUpdateProfile(editorBlocks);
       const controllerReceivedAt = performance.now();
       if (updateProfile) {
         debugLocalAction("notes.performance.blocks-propagation-received", {

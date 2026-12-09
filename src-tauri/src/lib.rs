@@ -1324,7 +1324,8 @@ fn save_note(
     app: AppHandle,
     state: State<'_, AppState>,
     note: NoteDocument,
-) -> Result<NoteDocument, String> {
+    base_revision: Option<String>,
+) -> Result<models::NoteSaveOutcome, String> {
     run_logged_command(
         "save_note",
         json!({
@@ -1333,7 +1334,45 @@ fn save_note(
         }),
         || {
             with_store(&app, state, |store| {
-                store.save_note(note).map_err(|error| error.to_string())
+                store
+                    .save_note_checked(note, base_revision.as_deref())
+                    .map_err(|error| error.to_string())
+            })
+        },
+    )
+}
+
+/// Polled by the open note editor to notice edits made outside Readr, so it is deliberately
+/// not logged.
+#[tauri::command]
+fn get_note_revision(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<Option<String>, String> {
+    with_store(&app, state, |store| {
+        store
+            .note_revision(&note_id)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+fn get_note_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<models::NoteSnapshot, String> {
+    run_logged_command(
+        "get_note_snapshot",
+        json!({
+            "noteId": note_id,
+        }),
+        || {
+            with_store(&app, state, |store| {
+                store
+                    .note_snapshot(&note_id)
+                    .map_err(|error| error.to_string())
             })
         },
     )
@@ -2209,6 +2248,8 @@ pub fn run() {
             get_standalone_note_delete_state,
             search_standalone_notes,
             save_note,
+            get_note_revision,
+            get_note_snapshot,
             log_note_debug_event,
             report_frontend_error,
             set_support_logging_enabled,

@@ -330,9 +330,37 @@ export function searchStandaloneNotes(query: string) {
   });
 }
 
-export function saveNote(note: NoteDocument) {
-  return invokeLogged<NoteDocument>("save_note", {
-    note
+export type NoteSnapshot = {
+  note: NoteDocument;
+  revision: string;
+};
+
+export type NoteSaveOutcome = {
+  /** "conflict": the file changed on disk since `baseRevision`; nothing was written. */
+  status: "saved" | "conflict";
+  note: NoteDocument;
+  revision: string;
+};
+
+/**
+ * Saves the note only if the file on disk is still at `baseRevision`; otherwise returns the
+ * file as it is now so the caller can merge.
+ */
+export function saveNote(note: NoteDocument, baseRevision: string | null) {
+  return invokeLogged<NoteSaveOutcome>("save_note", {
+    note,
+    baseRevision
+  });
+}
+
+/** Cheap change check, polled while a note is open; not logged. */
+export function getNoteRevision(noteId: string) {
+  return invoke<string | null>("get_note_revision", { noteId });
+}
+
+export function getNoteSnapshot(noteId: string) {
+  return invokeLogged<NoteSnapshot>("get_note_snapshot", {
+    noteId
   });
 }
 

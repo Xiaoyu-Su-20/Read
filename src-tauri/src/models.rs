@@ -406,6 +406,32 @@ pub struct NoteDocument {
     pub blocks: Vec<NoteBlock>,
 }
 
+/// A note as it is on disk, with the revision token of the file it was read from.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSnapshot {
+    pub note: NoteDocument,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteSaveStatus {
+    /// The note was written; `note` and `revision` describe the new file.
+    Saved,
+    /// The file changed on disk since the caller last synced with it. Nothing was written;
+    /// `note` and `revision` describe the file as it is now.
+    Conflict,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSaveOutcome {
+    pub status: NoteSaveStatus,
+    pub note: NoteDocument,
+    pub revision: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteIndexEntry {

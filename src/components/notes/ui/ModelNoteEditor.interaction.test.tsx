@@ -320,6 +320,55 @@ describe("ModelNoteEditor interactions", () => {
     expect(window.getSelection()?.toString()).toContain("Middle");
   });
 
+  it("applies an outside edit to the open note without losing the typed text or its undo", () => {
+    const note = createNote([
+      {
+        id: "a",
+        type: "paragraph",
+        children: [createTextNode("Hello")]
+      }
+    ]);
+    const rendered = renderEditor(note);
+
+    setCaret(blockContent(rendered.container, 0), 0);
+    act(() => {
+      dispatchBeforeInput(blockContent(rendered.container, 0), "insertText", "!");
+    });
+    const typedBlocks = latestBlocks(rendered.onChangeBlocks);
+    const callsBeforeOutsideEdit = rendered.onChangeBlocks.mock.calls.length;
+
+    // The controller merged a block an agent appended on disk into the same note.
+    rerenderEditor(rendered, {
+      ...note,
+      blocks: [
+        ...typedBlocks,
+        { id: "agent", type: "paragraph", children: [createTextNode("From the agent")] }
+      ]
+    });
+
+    expect(blockContent(rendered.container, 0).textContent).toBe("!Hello");
+    expect(blockContent(rendered.container, 1).textContent).toBe("From the agent");
+    expect(rendered.onChangeBlocks.mock.calls.length).toBe(callsBeforeOutsideEdit);
+
+    // Undo steps back over the outside edit first, then over the typed character.
+    const pressUndo = () =>
+      act(() => {
+        blockContent(rendered.container, 0).dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "z",
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true
+          })
+        );
+      });
+    pressUndo();
+    expect(rendered.container.querySelectorAll(".note-editor__block-content").length).toBe(1);
+    expect(blockContent(rendered.container, 0).textContent).toBe("!Hello");
+    pressUndo();
+    expect(blockContent(rendered.container, 0).textContent).toBe("Hello");
+  });
+
   it("undoes and redoes one typed character after the controller normalizes the local update", () => {
     const note = createNote([
       {

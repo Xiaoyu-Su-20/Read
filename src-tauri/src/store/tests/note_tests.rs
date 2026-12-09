@@ -476,3 +476,73 @@ fn search_standalone_notes_excludes_pdf_linked_notes() {
     assert!(!results.is_empty());
     assert!(results.iter().all(|result| result.note_id == standalone.id));
 }
+
+#[test]
+fn save_note_checked_writes_when_the_file_is_unchanged_since_the_base_revision() {
+    let temp = tempdir().unwrap();
+    let store = LibraryStore::new(temp.path().join("app"), temp.path().join("Reader"));
+
+    let created = store
+        .save_note_checked(standalone_note("Sync", "first"), None)
+        .unwrap();
+    assert_eq!(created.status, crate::models::NoteSaveStatus::Saved);
+    assert_eq!(
+        store.note_revision(&created.note.id).unwrap().as_deref(),
+        Some(created.revision.as_str())
+    );
+
+    let mut edited = created.note.clone();
+    edited.blocks = vec![note_block("second")];
+    let saved = store
+        .save_note_checked(edited, Some(&created.revision))
+        .unwrap();
+
+    assert_eq!(saved.status, crate::models::NoteSaveStatus::Saved);
+    assert_eq!(
+        store.note_snapshot(&saved.note.id).unwrap().note.blocks,
+        vec![note_block("second")]
+    );
+}
+
+#[test]
+fn save_note_checked_refuses_to_overwrite_a_file_changed_outside_the_app() {
+    let temp = tempdir().unwrap();
+    let store = LibraryStore::new(temp.path().join("app"), temp.path().join("Reader"));
+    let created = store
+        .save_note_checked(standalone_note("Sync", "mine"), None)
+        .unwrap();
+
+    // An agent rewrites the note file directly.
+    let mut agent_note = created.note.clone();
+    agent_note.blocks = vec![note_block("written by the agent, and longer")];
+    thread::sleep(Duration::from_millis(20));
+    std::fs::write(
+        store.paths.note_path(&agent_note.id),
+        serde_json::to_string_pretty(&agent_note).unwrap(),
+    )
+    .unwrap();
+
+    let mut edited = created.note.clone();
+    edited.blocks = vec![note_block("typed in the app")];
+    let outcome = store
+        .save_note_checked(edited, Some(&created.revision))
+        .unwrap();
+
+    assert_eq!(outcome.status, crate::models::NoteSaveStatus::Conflict);
+    assert_eq!(outcome.note.blocks, agent_note.blocks);
+    assert_ne!(outcome.revision, created.revision);
+    assert_eq!(
+        store.note_snapshot(&agent_note.id).unwrap().note.blocks,
+        agent_note.blocks,
+        "the agent's file must be left untouched"
+    );
+}
+
+#[test]
+fn note_revision_rejects_ids_that_are_not_plain_file_names() {
+    let temp = tempdir().unwrap();
+    let store = LibraryStore::new(temp.path().join("app"), temp.path().join("Reader"));
+
+    assert!(store.note_revision("../index").is_err());
+    assert_eq!(store.note_revision("missing-note").unwrap(), None);
+}
